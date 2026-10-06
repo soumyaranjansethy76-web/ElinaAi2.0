@@ -6,6 +6,11 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.AudioEffect
+import android.media.audiofx.NoiseSuppressor
+import android.os.SystemClock
 import android.util.Base64
 import com.elina.assistant.device.DeviceActionExecutor
 import com.elina.assistant.memory.MemoryStore
@@ -72,13 +77,30 @@ class GeminiLiveManager(
         private const val OUTPUT_RATE = 24000
 
         /** How long we wait for a reply (text or voice turn) before treating Live as stuck. */
-        private const val RESPONSE_TIMEOUT_MS = 7000L
+        private const val RESPONSE_TIMEOUT_MS = 12000L
 
         /** How long we wait for the "setupComplete" handshake before giving up on a connect attempt. */
         private const val SETUP_TIMEOUT_MS = 10000L
 
         /** Automatic reconnect attempts after an unexpected drop, before surfacing a hard ERROR. */
         private const val MAX_RECONNECT_ATTEMPTS = 3
+
+        /**
+         * Upper bound on how long we keep discarding the tail of an assistant turn that we cut off
+         * locally while waiting for the server's turnComplete/interrupted boundary. Safety valve only,
+         * so a missing boundary can never mute Elina permanently.
+         */
+        private const val STALE_AUDIO_DISCARD_MAX_MS = 20000L
+
+        /** Strips any number of leading "models/" prefixes so the id can never become "models/models/...". */
+        fun bareModelId(raw: String): String {
+            var id = raw.trim()
+            while (id.startsWith("models/", ignoreCase = true)) id = id.substring("models/".length).trim()
+            return id.ifBlank { MODEL }
+        }
+
+        /** The value for setup.model: exactly one "models/" prefix, whatever form the stored id has. */
+        fun normalizeModelId(raw: String): String = "models/${bareModelId(raw)}"
     }
 
     private val http = OkHttpClient.Builder().readTimeout(0, TimeUnit.MILLISECONDS).pingInterval(20, TimeUnit.SECONDS).build()
@@ -134,6 +156,23 @@ class GeminiLiveManager(
     private var track: AudioTrack? = null
     private val sendLock = Any()
 
+    /** Barge-in: every assistant audio response increments this; stale chunks check it. */
+    @Volatile private var audioGeneration = 0
+
+    @Volatile private var currentState: ConnectionState = ConnectionState.DISCONNECTED
+
+    /** True while the server is mid-way through an assistant turn (first chunk seen, no turnComplete/interrupted yet). */
+    @Volatile private var serverTurnActive = false
+
+    /**
+     * Set when we cut Elina off locally (stop button, typed message) while the server was still
+     * generating: the rest of that turn is stale and must not be played until the server's
+     * turnComplete/interrupted boundary arrives.
+     */
+    @Volatile private var discardStaleAudio = false
+    @Volatile private var discardStaleSinceMs = 0L
+    private val audioLock = Any()
+
     // ---------------------------------------------------------------------------------------
     // Connection lifecycle
     // ---------------------------------------------------------------------------------------
@@ -154,6 +193,7 @@ class GeminiLiveManager(
         userClosed = false
         terminalErrorReported = false
         setupComplete = false
+        resetTurnAudioState()
         running = true
         setState(ConnectionState.CONNECTING)
         val request = Request.Builder().url("$WS_BASE?key=${java.net.URLEncoder.encode(key, "UTF-8")}").build()
@@ -177,6 +217,7 @@ class GeminiLiveManager(
         micWanted = false
         recordThread = null
         pendingResponseText = null
+        resetTurnAudioState()
         socket?.close(1000, "user closed")
         socket = null
         closeAudio()
@@ -246,6 +287,7 @@ class GeminiLiveManager(
     }
 
     private fun sendTextFrameNow(text: String) {
+        invalidateAssistantAudio(discardRemainder = true)
         val msg = JSONObject().put("realtimeInput", JSONObject().put("text", text))
         synchronized(sendLock) { socket?.send(msg.toString()) }
         setState(ConnectionState.THINKING)
@@ -266,37 +308,89 @@ class GeminiLiveManager(
         running = true
         setState(ConnectionState.LISTENING)
         recordThread = Thread {
+            var recorder: AudioRecord? = null
+            var echoCanceler: AcousticEchoCanceler? = null
+            var noiseSuppressor: NoiseSuppressor? = null
+            var gainControl: AutomaticGainControl? = null
             try {
                 val min = AudioRecord.getMinBufferSize(
                     INPUT_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
                 )
-                val recorder = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    INPUT_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    max(min * 2, 4096),
-                )
-                val buf = ByteArray(3200) // 100 ms
-                recorder.startRecording()
-                while (running && recordThread?.isAlive == true) {
-                    val n = recorder.read(buf, 0, buf.size)
-                    if (n > 0) {
-                        val bytes = if (n == buf.size) buf else buf.copyOf(n)
-                        sendAudio(bytes)
-                    } else if (n < 0) {
-                        break // hardware/read error — stop instead of busy-looping on repeated errors
+                val rec = createAudioRecord(max(min * 2, 4096))
+                if (rec == null) {
+                    callback.onError("Microphone error: could not start audio capture")
+                } else {
+                    recorder = rec
+                    // Platform audio effects, each guarded: unsupported devices simply skip them.
+                    val sessionId = rec.audioSessionId
+                    echoCanceler = enableEffect("AcousticEchoCanceler", AcousticEchoCanceler.isAvailable()) { AcousticEchoCanceler.create(sessionId) }
+                    noiseSuppressor = enableEffect("NoiseSuppressor", NoiseSuppressor.isAvailable()) { NoiseSuppressor.create(sessionId) }
+                    gainControl = enableEffect("AutomaticGainControl", AutomaticGainControl.isAvailable()) { AutomaticGainControl.create(sessionId) }
+                    val buf = ByteArray(3200) // 100 ms
+                    rec.startRecording()
+                    while (running && recordThread?.isAlive == true) {
+                        val n = rec.read(buf, 0, buf.size)
+                        if (n > 0) {
+                            val bytes = if (n == buf.size) buf else buf.copyOf(n)
+                            sendAudio(bytes)
+                        } else if (n < 0) {
+                            break // hardware/read error — stop instead of busy-looping on repeated errors
+                        }
                     }
+                    rec.stop()
                 }
-                recorder.stop()
-                recorder.release()
             } catch (e: Exception) {
                 logE("Live audio capture failed", e)
                 callback.onError("Microphone error: ${e.message}")
+            } finally {
+                try { echoCanceler?.release() } catch (_: Exception) {}
+                try { noiseSuppressor?.release() } catch (_: Exception) {}
+                try { gainControl?.release() } catch (_: Exception) {}
+                try { recorder?.release() } catch (_: Exception) {}
             }
         }.apply { name = "ElinaLiveMic"; start() }
+    }
+
+    /**
+     * Prefers VOICE_COMMUNICATION (device AEC/NS tuned for speech while playing audio), then falls
+     * back to VOICE_RECOGNITION and MIC if a source is rejected or fails to initialise.
+     */
+    private fun createAudioRecord(bufferSize: Int): AudioRecord? {
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+        )
+        for (source in sources) {
+            var candidate: AudioRecord? = null
+            try {
+                candidate = AudioRecord(
+                    source,
+                    INPUT_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize,
+                )
+                if (candidate.state == AudioRecord.STATE_INITIALIZED) return candidate
+            } catch (e: Exception) {
+                logE("AudioRecord source $source unavailable", e)
+            }
+            try { candidate?.release() } catch (_: Exception) {}
+        }
+        return null
+    }
+
+    /** Creates and enables one platform audio effect; returns null (never throws) when unsupported. */
+    private fun <T : AudioEffect> enableEffect(name: String, available: Boolean, create: () -> T?): T? {
+        if (!available) return null
+        return try {
+            create()?.also { it.setEnabled(true) }
+        } catch (e: Exception) {
+            logE("$name unavailable on this device", e)
+            null
+        }
     }
 
     fun stopMic() {
@@ -325,8 +419,7 @@ class GeminiLiveManager(
     }
 
     fun interruptPlayback() {
-        track?.pause()
-        track?.flush()
+        invalidateAssistantAudio(discardRemainder = true)
         markTurnAnswered()
         callback.onInterrupted()
         setState(ConnectionState.LISTENING)
@@ -334,8 +427,57 @@ class GeminiLiveManager(
 
     /** Stops any audio Elina is currently playing without claiming any particular session state. */
     fun stopAudioPlayback() {
-        track?.pause()
-        track?.flush()
+        invalidateAssistantAudio(discardRemainder = true)
+        callback.onInterrupted()
+    }
+
+    /**
+     * Server-signalled barge-in (serverContent.interrupted). The server has already stopped
+     * generating, so there is no stale tail to discard. The Live session stays open; this never
+     * reconnects.
+     */
+    private fun handleServerInterrupted() {
+        invalidateAssistantAudio(discardRemainder = false)
+        serverTurnActive = false
+        discardStaleAudio = false
+        callback.onInterrupted()
+        // If a newer text/voice turn is still waiting on its reply, keep THINKING and leave its
+        // watchdog armed; this interruption belongs to the older turn.
+        if (turnAnswered) {
+            setState(if (micWanted) ConnectionState.LISTENING else ConnectionState.READY)
+        }
+    }
+
+    /**
+     * Invalidates all assistant audio produced so far: bumps the generation, stops and flushes local
+     * playback, and zeroes the audio level so lip-sync closes immediately. With [discardRemainder],
+     * the rest of the in-flight server turn is also dropped until its boundary arrives.
+     */
+    private fun invalidateAssistantAudio(discardRemainder: Boolean) {
+        synchronized(audioLock) {
+            audioGeneration++
+            if (discardRemainder && serverTurnActive) {
+                discardStaleAudio = true
+                discardStaleSinceMs = SystemClock.elapsedRealtime()
+            }
+            try { track?.pause() } catch (_: Exception) {}
+            try { track?.flush() } catch (_: Exception) {}
+        }
+        callback.onAudioLevel(0f)
+    }
+
+    private fun shouldDiscardStaleAudio(): Boolean {
+        if (!discardStaleAudio) return false
+        if (SystemClock.elapsedRealtime() - discardStaleSinceMs > STALE_AUDIO_DISCARD_MAX_MS) {
+            discardStaleAudio = false
+            return false
+        }
+        return true
+    }
+
+    private fun resetTurnAudioState() {
+        serverTurnActive = false
+        discardStaleAudio = false
     }
 
     // ---------------------------------------------------------------------------------------
@@ -451,7 +593,7 @@ class GeminiLiveManager(
             code == 429 || "RESOURCE_EXHAUSTED" in upperStatus ->
                 "Quota problem: you've hit your Gemini API usage limit. Try again later. (Gemini said: $message)"
             code == 404 || (message.contains("model", true) && message.contains("not found", true)) ->
-                "Unsupported model: \"${AppConfig.liveModel.ifBlank { MODEL }}\" isn't available for this key/region. (Gemini said: $message)"
+                "Unsupported model: \"${bareModelId(AppConfig.liveModel)}\" isn't available for this key/region. (Gemini said: $message)"
             code == 400 || "INVALID_ARGUMENT" in upperStatus ->
                 "Malformed request: the app sent something Gemini didn't accept. (Gemini said: $message)"
             else ->
@@ -477,6 +619,10 @@ class GeminiLiveManager(
     // ---------------------------------------------------------------------------------------
 
     private fun sendAudio(data: ByteArray) {
+        if (!setupComplete || socket == null) return
+        // No local barge-in here: a PCM chunk arriving is not proof the user is speaking (it can be
+        // room noise or Elina's own echo). The mic stays live and Gemini's activity detection
+        // (setup.realtimeInputConfig.activityHandling) decides; we react to serverContent.interrupted.
         val payload = Base64.encodeToString(data, Base64.NO_WRAP)
         val obj = JSONObject().put(
             "realtimeInput", JSONObject().put(
@@ -576,8 +722,9 @@ class GeminiLiveManager(
                 )
             )
         val setup = JSONObject()
-            .put("model", "models/${AppConfig.liveModel.ifBlank { MODEL }}")
+            .put("model", normalizeModelId(AppConfig.liveModel))
             .put("generationConfig", generationConfig)
+            .put("realtimeInputConfig", JSONObject().put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS"))
             .put("inputAudioTranscription", JSONObject())
             .put("outputAudioTranscription", JSONObject())
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system + "\n\nExplicit memories:\n" + memoryStore.summary()))))
@@ -635,14 +782,16 @@ class GeminiLiveManager(
                 val sc = root.optJSONObject("serverContent")
                 if (sc != null) {
                     if (sc.optBoolean("interrupted", false)) {
-                        interruptPlayback()
+                        handleServerInterrupted()
                     }
                     sc.optJSONObject("inputTranscription")?.optString("text")?.takeIf { it.isNotBlank() }?.let {
                         lastUserText = it
                         callback.onUserTranscript(it)
                     }
                     sc.optJSONObject("outputTranscription")?.optString("text")?.takeIf { it.isNotBlank() }?.let {
-                        if (suppressNextAssistantSignal) {
+                        if (shouldDiscardStaleAudio()) {
+                            // Transcript of a turn we already cut off locally — drop it.
+                        } else if (suppressNextAssistantSignal) {
                             suppressNextAssistantSignal = false
                         } else {
                             markTurnAnswered()
@@ -651,20 +800,32 @@ class GeminiLiveManager(
                     }
                     val parts = sc.optJSONObject("modelTurn")?.optJSONArray("parts")
                     if (parts != null) {
-                        markTurnAnswered()
-                        for (i in 0 until parts.length()) {
-                            val part = parts.optJSONObject(i) ?: continue
-                            val inline = part.optJSONObject("inlineData") ?: continue
-                            val b64 = inline.optString("data")
-                            if (b64.isNotBlank()) playAudio(Base64.decode(b64, Base64.DEFAULT))
+                        serverTurnActive = true
+                        if (!shouldDiscardStaleAudio()) {
+                            markTurnAnswered()
+                            val responseGen = audioGeneration
+                            for (i in 0 until parts.length()) {
+                                val part = parts.optJSONObject(i) ?: continue
+                                val inline = part.optJSONObject("inlineData") ?: continue
+                                val b64 = inline.optString("data")
+                                if (b64.isNotBlank()) playAudio(Base64.decode(b64, Base64.DEFAULT), responseGen)
+                            }
+                            if (responseGen == audioGeneration) setState(ConnectionState.SPEAKING)
                         }
-                        setState(ConnectionState.SPEAKING)
                     }
                     if (sc.optBoolean("turnComplete", false)) {
-                        markTurnAnswered()
-                        pendingResponseText = null
-                        callback.onTurnComplete()
-                        setState(if (micWanted) ConnectionState.LISTENING else ConnectionState.READY)
+                        serverTurnActive = false
+                        val staleBoundary = discardStaleAudio
+                        discardStaleAudio = false
+                        if (staleBoundary && !turnAnswered) {
+                            // End of the older turn we already cut off; a newer turn is still pending,
+                            // so don't mark it answered or complete.
+                        } else {
+                            markTurnAnswered()
+                            pendingResponseText = null
+                            callback.onTurnComplete()
+                            setState(if (micWanted) ConnectionState.LISTENING else ConnectionState.READY)
+                        }
                     }
                 }
                 root.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
@@ -684,13 +845,17 @@ class GeminiLiveManager(
             disarmResponseWatchdog()
             disarmSetupWatchdog()
             closeAudio()
+            resetTurnAudioState()
+            val code = response?.code ?: -1
+            if (code == 400 || code == 401 || code == 403 || code == 404) terminalErrorReported = true
             callback.onError(classifySocketFailure(t, response))
             socket = null
             if (!userClosed && !terminalErrorReported) {
                 scheduleReconnectOrGiveUp()
             } else {
                 running = false
-                setState(ConnectionState.DISCONNECTED)
+                // Preserve ERROR if terminal; otherwise DISCONNECTED
+                if (!terminalErrorReported) setState(ConnectionState.DISCONNECTED) else setState(ConnectionState.ERROR)
             }
         }
 
@@ -699,6 +864,7 @@ class GeminiLiveManager(
             callback.onError("DEBUG: WebSocket closed code=$code reason=$reason")
             disarmResponseWatchdog()
             closeAudio()
+            resetTurnAudioState()
             if (!userClosed && !terminalErrorReported && code != 1000) {
                 scheduleReconnectOrGiveUp()
             } else if (!terminalErrorReported) {
@@ -710,6 +876,7 @@ class GeminiLiveManager(
     }
 
     private fun setState(state: ConnectionState) {
+        currentState = state
         callback.onState(state)
     }
 
@@ -736,8 +903,9 @@ class GeminiLiveManager(
         sendToolResponse(id, name, result)
     }
 
-    private fun playAudio(pcm: ByteArray) {
+    private fun playAudio(pcm: ByteArray, gen: Int = audioGeneration) {
         if (pcm.isEmpty() || backgrounded) return
+        if (gen != audioGeneration) return
         var sum = 0.0
         var i = 0
         while (i + 1 < pcm.size) {
@@ -766,6 +934,7 @@ class GeminiLiveManager(
         // Always (re)confirm playing state before writing: play() on an already-playing track is
         // a harmless no-op, but this is what lets playback resume correctly after the track was
         // paused by pauseForBackground() (or any other pause) instead of silently buffering silence.
+        if (gen != audioGeneration) return // invalidated while the track was being set up
         track?.play()
         track?.write(pcm, 0, pcm.size)
     }
