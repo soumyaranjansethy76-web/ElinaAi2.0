@@ -1,6 +1,0 @@
-<resources>
-    <string name="app_name">"Elena"</string>
-    <string name="main_activity_title">"Elena AI Assistant"</string>
-    <string name="pilot_name">Elena Pilot</string>
-    <string name="pilot_about">Lets Elena read the screen, tap and type for you, only while she does something you asked for in Elena. The words on the screen then go to the AI you chose. She asks before sending, buying or deleting, never types passwords, and stays out of banking apps. Stop her with the STOP button.</string>
-</resources>
